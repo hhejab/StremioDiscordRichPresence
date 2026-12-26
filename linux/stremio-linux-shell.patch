@@ -5,11 +5,32 @@ index 7f8e421..cc39811 100644
 @@ -1 +1 @@
 -pub const CLIENT_ID: &str = "1452620752263319665";
 +pub const CLIENT_ID: &str = "997798118185771059";
+diff --git a/src/app/discord/metadata.rs b/src/app/discord/metadata.rs
+new file mode 100644
+index 0000000..a27e58b
+--- /dev/null
++++ b/src/app/discord/metadata.rs
+@@ -0,0 +1,15 @@
++use serde::Deserialize;
++
++/// Additional display metadata supplied by the injected web bridge.
++#[derive(Debug, Default, Deserialize)]
++#[serde(rename_all = "camelCase")]
++pub struct MediaMetadata {
++    pub name: Option<String>,
++    pub episode: Option<String>,
++    pub year: Option<String>,
++    pub poster: Option<String>,
++    pub thumbnail: Option<String>,
++    pub id: Option<String>,
++    pub video_id: Option<String>,
++    pub media_type: Option<String>,
++}
 diff --git a/src/app/discord/mod.rs b/src/app/discord/mod.rs
-index 4717b59..ce5353a 100644
+index 4717b59..2bbc130 100644
 --- a/src/app/discord/mod.rs
 +++ b/src/app/discord/mod.rs
-@@ -1,62 +1,451 @@
+@@ -1,62 +1,521 @@
  mod config;
 +pub mod metadata;
  
@@ -48,6 +69,7 @@ index 4717b59..ce5353a 100644
 +    imdb_url: Option<String>,
 +    stremio_url: Option<String>,
 +    timestamps: Option<(i64, Option<i64>)>,
++    paused_position: Option<(i64, Option<i64>)>,
 +}
 +
 +fn bounded(value: &str) -> String {
@@ -62,6 +84,17 @@ index 4717b59..ce5353a 100644
 +    value.filter(|value| {
 +        url::Url::parse(value).is_ok_and(|url| matches!(url.scheme(), "https" | "http"))
 +    })
++}
++
++fn format_time(seconds: i64) -> String {
++    let hours = seconds / 3600;
++    let minutes = (seconds / 60) % 60;
++    let seconds = seconds % 60;
++    if hours > 0 {
++        format!("{hours}:{minutes:02}:{seconds:02}")
++    } else {
++        format!("{minutes:02}:{seconds:02}")
++    }
 +}
 +
 +impl Presence {
@@ -82,12 +115,18 @@ index 4717b59..ce5353a 100644
 +        } else {
 +            assets = assets.small_image("https://raw.githubusercontent.com/Stremio/stremio-web/development/images/icon.png").small_text("Playing");
 +        }
-+        let state = match (&self.episode, self.paused) {
++        let mut state = match (&self.episode, self.paused) {
 +            (Some(episode), true) => format!("Paused · {episode}"),
 +            (Some(episode), false) => episode.clone(),
 +            (None, true) => "Paused".into(),
 +            (None, false) => "Watching".into(),
 +        };
++        if self.paused && let Some((position, duration)) = self.paused_position {
++            state.push_str(&format!(" · {}", format_time(position)));
++            if let Some(duration) = duration {
++                state.push_str(&format!(" / {}", format_time(duration)));
++            }
++        }
 +        let mut activity = Activity::default()
 +            .activity_type(ActivityType::Watching)
 +            .details(bounded(&self.details))
@@ -100,7 +139,9 @@ index 4717b59..ce5353a 100644
 +        if let Some(url) = &self.stremio_url {
 +            buttons.push(Button::new("Watch on Stremio", url.clone()));
 +        }
-+        activity = activity.buttons(buttons);
++        if !buttons.is_empty() {
++            activity = activity.buttons(buttons);
++        }
 +        if !self.paused
 +            && let Some((start, end)) = self.timestamps
 +        {
@@ -119,6 +160,8 @@ index 4717b59..ce5353a 100644
 +    active: bool,
 +    loading: bool,
 +    paused: bool,
++    buffering: bool,
++    seeking: bool,
 +    metadata: Option<Presence>,
 +    source_title: Option<String>,
 +    position: Option<f64>,
@@ -129,18 +172,26 @@ index 4717b59..ce5353a 100644
 +
 +impl Playback {
 +    fn presence(&self) -> Option<Presence> {
-+        if !self.active {
++        if !self.active || self.loading {
 +            return None;
 +        }
 +        self.metadata.clone().map(|mut presence| {
 +            presence.paused = self.paused;
 +            presence.timestamps = (!self.paused).then_some(self.clock).flatten();
++            presence.paused_position = if self.paused {
++                self.position.map(|position| (
++                    position.floor() as i64,
++                    self.duration.map(|duration| duration.floor() as i64),
++                ))
++            } else {
++                None
++            };
 +            presence
 +        })
 +    }
 +
 +    fn update_clock(&mut self, now: i64) {
-+        if self.paused || self.loading {
++        if self.paused || self.loading || self.buffering || self.seeking {
 +            self.clock = None;
 +            return;
 +        }
@@ -176,6 +227,7 @@ index 4717b59..ce5353a 100644
 -    client: RefCell<DiscordIpcClient>,
 +    playback: RefCell<Playback>,
 +    sender: Sender<Command>,
++    last_published: RefCell<Option<Presence>>,
 +    connected: Arc<AtomicBool>,
  }
  
@@ -199,12 +251,14 @@ index 4717b59..ce5353a 100644
 +                            .unwrap_or_else(|_| CLIENT_ID.to_owned()),
 +                    ),
 +                    RETRY_INTERVAL,
++                    std::env::var("STREMIO_DISCORD_AUTO").is_ok_and(|value| value == "1"),
 +                )
 +            })
 +            .expect("Failed to start Discord worker");
 +        Self {
 +            playback: RefCell::default(),
 +            sender,
++            last_published: RefCell::default(),
 +            connected,
 +        }
      }
@@ -214,9 +268,12 @@ index 4717b59..ce5353a 100644
 -            warn!("Failed to connect: {e}");
 -            return false;
 -        }
--
--        true
 +        self.sender.send(Command::Enable(true)).ok();
++        self.is_connected()
++    }
+ 
+-        true
++    pub fn is_connected(&self) -> bool {
 +        self.connected.load(Ordering::Relaxed)
      }
  
@@ -237,6 +294,11 @@ index 4717b59..ce5353a 100644
 +        playback.duration = None;
 +        playback.clock = None;
 +        playback.paused = false;
++        playback.buffering = false;
++        playback.seeking = false;
++        playback.speed = 1.0;
++        drop(playback);
++        self.publish();
 +    }
 +
 +    pub fn playback_started(&self) {
@@ -353,11 +415,35 @@ index 4717b59..ce5353a 100644
 +        drop(playback);
 +        self.publish();
 +    }
-+
+ 
+-        if let Err(e) = self.client.borrow_mut().set_activity(activity) {
+-            error!("Failed to set activity: {e}");
 +    pub fn property_changed(&self, name: &str, value: &serde_json::Value) {
 +        if name == "pause" {
 +            if let Some(paused) = value.as_bool() {
 +                self.set_paused(paused);
++            }
++            return;
++        }
++        if matches!(name, "paused-for-cache" | "seeking") {
++            if let Some(waiting) = value.as_bool() {
++                let mut playback = self.playback.borrow_mut();
++                if playback.active && !playback.loading {
++                    let flag = if name == "paused-for-cache" {
++                        &mut playback.buffering
++                    } else {
++                        &mut playback.seeking
++                    };
++                    if *flag != waiting {
++                        *flag = waiting;
++                        playback.clock = None;
++                        // Do not restart an elapsed timer using an old position.
++                        // The next MPV time-pos event will establish a fresh clock.
++                        playback.position = None;
++                    }
++                }
++                drop(playback);
++                self.publish();
 +            }
 +            return;
 +        }
@@ -384,9 +470,7 @@ index 4717b59..ce5353a 100644
 +        drop(playback);
 +        self.publish();
 +    }
- 
--        if let Err(e) = self.client.borrow_mut().set_activity(activity) {
--            error!("Failed to set activity: {e}");
++
 +    pub fn set_activity(&self, details: String, _state: String, image: Option<String>) {
 +        // Native playback owns pause/stop. Keep legacy frontend activity as a
 +        // fallback only; a late frontend message must not resurrect a stopped video.
@@ -405,13 +489,18 @@ index 4717b59..ce5353a 100644
 +        // authoritative stop signal, not media.status or React effect cleanup.
 +        if !self.playback.borrow().active {
 +            self.sender.send(Command::Update(None)).ok();
-         }
-     }
++        }
++    }
 +
 +    fn publish(&self) {
-+        self.sender
-+            .send(Command::Update(self.playback.borrow().presence()))
-+            .ok();
++        // MPV clock callbacks are frequent. Suppress duplicate states before
++        // sending them to the worker, even while Discord is unavailable.
++        let desired = self.playback.borrow().presence();
++        let mut last = self.last_published.borrow_mut();
++        if *last != desired {
++            *last = desired.clone();
++            self.sender.send(Command::Update(desired)).ok();
++        }
 +    }
 +}
 +
@@ -419,15 +508,16 @@ index 4717b59..ce5353a 100644
 +    fn drop(&mut self) {
 +        self.shutdown();
 +    }
- }
++}
 +
 +fn run<C: DiscordIpc>(
 +    receiver: Receiver<Command>,
 +    connected: Arc<AtomicBool>,
 +    mut client: C,
 +    retry_interval: Duration,
++    initially_enabled: bool,
 +) {
-+    let mut enabled = true;
++    let mut enabled = initially_enabled;
 +    let mut desired: Option<Presence> = None;
 +    let mut dirty = true;
 +    let mut next_retry = Instant::now();
@@ -477,259 +567,24 @@ index 4717b59..ce5353a 100644
 +                // when playback is paused and no further media events arrive.
 +                dirty = desired.is_some();
 +            }
-+        }
-+    }
+         }
+     }
 +    if connected.swap(false, Ordering::Relaxed) {
 +        client.clear_activity().ok();
 +        client.close().ok();
 +    }
 +    // Do not join this worker on the UI thread: an unresponsive Discord handshake
 +    // must not prevent app exit. Process exit also closes any remaining socket.
-+}
+ }
 +
 +#[cfg(test)]
 +mod tests;
-diff --git a/src/app/imp.rs b/src/app/imp.rs
-index 21c4a84..e6a59c7 100644
---- a/src/app/imp.rs
-+++ b/src/app/imp.rs
-@@ -1,4 +1,7 @@
--use std::cell::{Cell, RefCell};
-+use std::{
-+    cell::{Cell, RefCell},
-+    rc::Rc,
-+};
- 
- use adw::{prelude::*, subclass::prelude::*};
- use gtk::glib::{self, Properties, clone};
-@@ -32,6 +35,7 @@ pub struct Application {
-     startup_url: RefCell<String>,
-     #[property(get, set)]
-     decorations: Cell<bool>,
-+    discord: RefCell<Option<Rc<Discord>>>,
-     tray: RefCell<Option<Tray>>,
-     mpris: RefCell<Option<Mpris>>,
-     window: RefCell<Option<Window>>,
-@@ -72,14 +76,15 @@ impl ApplicationImpl for Application {
-         let tray = Tray::default();
-         let video = Video::default();
-         let mpris = Mpris::default();
--        let discord = Discord::new();
-+        let discord = Rc::new(Discord::new());
-+        *self.discord.borrow_mut() = Some(discord.clone());
- 
-         let startup_url = self.startup_url.borrow();
-         let dev_mode = self.dev_mode.get();
- 
-         let webview = WebView::default();
--        webview.load_uri(&startup_url);
-         webview.inject_script(PRELOAD_SCRIPT);
-+        webview.load_uri(&startup_url);
-         webview.dev_mode(dev_mode);
- 
-         let window = Window::new(&app);
-@@ -88,14 +93,24 @@ impl ApplicationImpl for Application {
-         window.set_overlay(&webview);
- 
-         video.connect_playback_started(clone!(
-+            #[weak]
-+            video,
-+            #[strong]
-+            discord,
-             #[weak]
-             mpris,
-             move || {
-                 mpris.start();
-+                discord.playback_started();
-+                for name in ["pause", "time-pos", "duration", "speed"] {
-+                    video.observe_mpv_property(name.to_owned());
-+                }
-             }
-         ));
- 
-         video.connect_playback_ended(clone!(
-+            #[strong]
-+            discord,
-             #[weak]
-             window,
-             #[weak]
-@@ -103,6 +118,7 @@ impl ApplicationImpl for Application {
-             #[weak]
-             mpris,
-             move |reason| {
-+                discord.playback_ended(reason);
-                 mpris.stop();
-                 window.enable_idling();
- 
-@@ -116,9 +132,12 @@ impl ApplicationImpl for Application {
-         ));
- 
-         video.connect_mpv_property_change(clone!(
-+            #[strong]
-+            discord,
-             #[weak]
-             webview,
-             move |name, value| {
-+                discord.property_changed(name, &value);
-                 let message = ipc::create_response(IpcEvent::Mpv(IpcEventMpv::Change((
-                     name.to_string(),
-                     value,
-@@ -159,6 +178,7 @@ impl ApplicationImpl for Application {
-                             webview.send(&message);
-                         }
-                         IpcEvent::MediaStatus(status) => {
-+                            discord.set_paused(status);
-                             mpris.set_status(status);
- 
-                             if status {
-@@ -168,12 +188,16 @@ impl ApplicationImpl for Application {
-                             }
-                         }
-                         IpcEvent::MediaMetadata((title, artist, artwork)) => {
-+                            discord.set_metadata(title.clone(), artist.clone(), artwork.clone());
-                             mpris.set_metadata(title, artist, artwork);
-                         }
-                         IpcEvent::Quit => {
-                             app.quit();
-                         }
-                         IpcEvent::Discord(event) => match event {
-+                            IpcEventDiscord::Metadata(metadata) => {
-+                                discord.set_rich_metadata(metadata)
-+                            }
-                             IpcEventDiscord::Connect => {
-                                 let connected = discord.connect();
-                                 let message = ipc::create_response(IpcEvent::Discord(
-@@ -191,6 +215,9 @@ impl ApplicationImpl for Application {
-                         IpcEvent::Mpv(event) => match event {
-                             IpcEventMpv::Observe(name) => video.observe_mpv_property(name),
-                             IpcEventMpv::Command((name, args)) => {
-+                                if name == "loadfile" {
-+                                    discord.prepare_playback();
-+                                }
-                                 video.send_mpv_command(name, args)
-                             }
-                             IpcEventMpv::Set((name, value)) => video.set_mpv_property(name, value),
-@@ -308,6 +335,10 @@ impl ApplicationImpl for Application {
-     }
- 
-     fn shutdown(&self) {
-+        if let Some(discord) = self.discord.take() {
-+            discord.shutdown();
-+        }
-+
-         if let Some(window) = self.window.take() {
-             window.destroy();
-         }
-diff --git a/src/app/ipc/event.rs b/src/app/ipc/event.rs
-index 4f07337..7f8ad87 100644
---- a/src/app/ipc/event.rs
-+++ b/src/app/ipc/event.rs
-@@ -14,6 +14,7 @@ pub enum IpcEventMpv {
- 
- #[derive(Deserialize, Debug)]
- pub enum IpcEventDiscord {
-+    Metadata(crate::app::discord::metadata::MediaMetadata),
-     Status(bool),
-     Connect,
-     Disconnect,
-diff --git a/src/app/ipc/preload.js b/src/app/ipc/preload.js
-index fd19a5c..84cf8cb 100644
---- a/src/app/ipc/preload.js
-+++ b/src/app/ipc/preload.js
-@@ -1,3 +1,52 @@
-+// Read Stremio's already-loaded player model. This bridge performs no network requests.
-+const enrichDiscordMetadata = (() => {
-+    let revision = 0;
-+    return (message, post) => {
-+        let event;
-+        try { event = JSON.parse(message); } catch (_) { return; }
-+        if (event.type !== 6 || event.args?.[0] !== 'media.metadata') return;
-+        const media = event.args[1];
-+        if (!media || typeof media.title !== 'string') return;
-+        const currentRevision = ++revision;
-+        const hash = location.hash;
-+        const emit = value => {
-+            if (revision === currentRevision && location.hash === hash) {
-+                post(JSON.stringify({type:6,args:['discord-media-context',value]}));
-+            }
-+        };
-+        // Some custom/test frontends only supply the standard media metadata.
-+        if (typeof window.core?.getState !== 'function') return;
-+        Promise.resolve().then(() => window.core.getState('player')).then(player => {
-+            if (player?.metaItem?.type !== 'Ready') return;
-+            const meta = player.metaItem.content;
-+            const selected = player.selected;
-+            const id = selected?.metaRequest?.path?.id || meta?.id;
-+            const videoId = selected?.streamRequest?.path?.id || id;
-+            const mediaType = selected?.metaRequest?.path?.type || meta?.type;
-+            if (!meta || typeof id !== 'string' || typeof videoId !== 'string') return;
-+            // A delayed snapshot must not enrich metadata for a different episode.
-+            let route;
-+            try { route = hash.split('?')[0].replace(/^#\/?/, '').split('/').map(decodeURIComponent); }
-+            catch (_) { return; }
-+            if (route[0] === 'player' && route.length === 7 && (route[5] !== id || route[6] !== videoId)) return;
-+            const video = Array.isArray(meta.videos) ? meta.videos.find(video => video.id === videoId) : null;
-+            const numbers = videoId.split(':');
-+            const season = video?.season ?? numbers[1];
-+            const episode = video?.episode ?? numbers[2];
-+            const suffix = mediaType === 'series' && /^\d+$/.test(String(season)) && /^\d+$/.test(String(episode)) ? `S${season} · E${episode}` : null;
-+            const title = video?.title || video?.name || (media.artist ? media.title.replace(/\s*\(\d+x\d+\)$/, '') : null);
-+            emit({
-+                id, videoId, mediaType,
-+                name: typeof meta.name === 'string' ? meta.name : media.artist || media.title,
-+                episode: title ? `${title}${suffix ? ` (${suffix})` : ''}` : suffix,
-+                year: String(meta.releaseInfo || meta.year || ''),
-+                poster: typeof meta.poster === 'string' ? meta.poster : null,
-+                thumbnail: typeof video?.thumbnail === 'string' ? video.thumbnail : null,
-+            });
-+        }).catch(() => {}); // Core reloads must not interrupt playback or basic presence.
-+    };
-+})();
-+
- const createIpc = () => {
-     let listeners = [];
- 
-@@ -9,6 +58,7 @@ const createIpc = () => {
- 
-     const postMessage = (data) => {
-         globalThis.webkit.messageHandlers.ipc.postMessage(data);
-+        enrichDiscordMetadata(data, value => globalThis.webkit.messageHandlers.ipc.postMessage(value));
-     };
- 
-     const addEventListener = (name, listener) => {
-@@ -54,7 +104,9 @@ globalThis.chrome = {
- };
- 
- window.ipc.addEventListener('message', (message) => {
--    window.qt.webChannelTransport.onmessage(message);
-+    if (typeof window.qt.webChannelTransport.onmessage === "function") {
-+        window.qt.webChannelTransport.onmessage(message);
-+    }
- });
- 
- window.stremio_server_ipc_key = "LINUX";
-diff --git a/src/app/ipc/request.rs b/src/app/ipc/request.rs
-index 41230fb..fae5d98 100644
---- a/src/app/ipc/request.rs
-+++ b/src/app/ipc/request.rs
-@@ -110,6 +110,11 @@ impl TryFrom<IpcMessageRequest> for IpcEvent {
- 
-                                 Ok(IpcEvent::MediaStatus(data.paused))
-                             }
-+                            "discord-media-context" => {
-+                                let metadata = serde_json::from_value(data)
-+                                    .map_err(|_| "Invalid Discord media metadata")?;
-+                                Ok(IpcEvent::Discord(IpcEventDiscord::Metadata(metadata)))
-+                            }
-                             "discord-connect" => Ok(IpcEvent::Discord(IpcEventDiscord::Connect)),
-                             "discord-disconnect" => {
-                                 Ok(IpcEvent::Discord(IpcEventDiscord::Disconnect))
 diff --git a/src/app/discord/tests.rs b/src/app/discord/tests.rs
 new file mode 100644
-index 0000000..8c30433
+index 0000000..9f0f341
 --- /dev/null
 +++ b/src/app/discord/tests.rs
-@@ -0,0 +1,345 @@
+@@ -0,0 +1,416 @@
 +use super::*;
 +use discord_rich_presence::error::Error;
 +use serde_json::{Value, json};
@@ -741,6 +596,7 @@ index 0000000..8c30433
 +        Discord {
 +            playback: RefCell::default(),
 +            sender,
++            last_published: RefCell::default(),
 +            connected: Arc::new(AtomicBool::new(false)),
 +        },
 +        receiver,
@@ -876,7 +732,7 @@ index 0000000..8c30433
 +        last: Arc::new(Mutex::new(None)),
 +    };
 +    let status = connected.clone();
-+    let worker = thread::spawn(move || run(receiver, status, client, RETRY_INTERVAL));
++    let worker = thread::spawn(move || run(receiver, status, client, RETRY_INTERVAL, true));
 +    let next = || output.recv_timeout(Duration::from_secs(2)).unwrap();
 +    assert_eq!(next(), json!("connect"));
 +    assert_eq!(next(), Value::Null);
@@ -935,6 +791,7 @@ index 0000000..8c30433
 +            Arc::new(AtomicBool::new(false)),
 +            client,
 +            Duration::from_millis(30),
++            true,
 +        )
 +    });
 +    let next = || output.recv_timeout(Duration::from_secs(2)).unwrap();
@@ -1075,24 +932,346 @@ index 0000000..8c30433
 +    discord.property_changed("time-pos", &json!(50));
 +    assert!(discord.playback.borrow().presence().is_none());
 +}
-diff --git a/src/app/discord/metadata.rs b/src/app/discord/metadata.rs
-new file mode 100644
-index 0000000..a27e58b
---- /dev/null
-+++ b/src/app/discord/metadata.rs
-@@ -0,0 +1,15 @@
-+use serde::Deserialize;
 +
-+/// Additional display metadata supplied by the injected web bridge.
-+#[derive(Debug, Default, Deserialize)]
-+#[serde(rename_all = "camelCase")]
-+pub struct MediaMetadata {
-+    pub name: Option<String>,
-+    pub episode: Option<String>,
-+    pub year: Option<String>,
-+    pub poster: Option<String>,
-+    pub thumbnail: Option<String>,
-+    pub id: Option<String>,
-+    pub video_id: Option<String>,
-+    pub media_type: Option<String>,
++#[test]
++fn buffering_and_seeking_remove_the_timer_until_a_fresh_position() {
++    let (discord, _) = controller();
++    discord.set_metadata("Movie".into(), None, None);
++    discord.playback_started();
++    discord.property_changed("duration", &json!(120));
++    discord.property_changed("time-pos", &json!(30));
++    assert!(discord.playback.borrow().clock.is_some());
++    for flag in ["paused-for-cache", "seeking"] {
++        discord.property_changed(flag, &json!(true));
++        discord.property_changed("time-pos", &json!(35));
++        assert!(discord.playback.borrow().clock.is_none());
++        discord.property_changed(flag, &json!(false));
++        assert!(discord.playback.borrow().clock.is_none());
++        discord.property_changed("time-pos", &json!(45));
++        assert!(discord.playback.borrow().clock.is_some());
++    }
++    discord.prepare_playback();
++    assert!(discord.playback.borrow().presence().is_none());
 +}
++
++#[test]
++fn producer_deduplicates_updates_while_worker_is_busy() {
++    let (discord, receiver) = controller();
++    discord.set_metadata("Movie".into(), None, None);
++    discord.playback_started();
++    for _ in 0..100 {
++        discord.set_paused(false);
++    }
++    assert_eq!(receiver.len(), 1);
++}
++
++#[test]
++fn worker_waits_for_explicit_connect_when_auto_is_off() {
++    let (sender, receiver) = flume::unbounded();
++    let (events, output) = flume::unbounded();
++    let client = FakeClient {
++        events,
++        fail_write: Arc::new(AtomicBool::new(false)),
++        fail_connect: Arc::new(AtomicBool::new(false)),
++        last: Arc::new(Mutex::new(None)),
++    };
++    let worker = thread::spawn(move || run(
++        receiver, Arc::new(AtomicBool::new(false)), client,
++        Duration::from_millis(20), false,
++    ));
++    assert!(output.recv_timeout(Duration::from_millis(80)).is_err());
++    sender.send(Command::Enable(true)).unwrap();
++    assert_eq!(output.recv_timeout(Duration::from_secs(2)).unwrap(), json!("connect"));
++    assert_eq!(output.recv_timeout(Duration::from_secs(2)).unwrap(), Value::Null);
++    sender.send(Command::Shutdown).unwrap();
++    worker.join().unwrap();
++}
++
++
++#[test]
++fn paused_card_shows_real_position_without_running_timestamps() {
++    let (discord, _) = controller();
++    discord.set_metadata("Movie".into(), None, None);
++    discord.playback_started();
++    discord.property_changed("duration", &json!(7200));
++    discord.property_changed("time-pos", &json!(90));
++    discord.set_paused(true);
++    let presence = discord.playback.borrow().presence().unwrap();
++    let payload = serde_json::to_value(presence.activity()).unwrap();
++    assert_eq!(payload["state"], "Paused · 01:30 / 2:00:00");
++    assert!(payload.get("timestamps").is_none());
++}
+diff --git a/src/app/imp.rs b/src/app/imp.rs
+index bc2ce4e..53181e0 100644
+--- a/src/app/imp.rs
++++ b/src/app/imp.rs
+@@ -1,4 +1,7 @@
+-use std::cell::{Cell, RefCell};
++use std::{
++    cell::{Cell, RefCell},
++    rc::Rc,
++};
+ 
+ use adw::{prelude::*, subclass::prelude::*};
+ use gtk::glib::{self, Properties, clone};
+@@ -32,6 +35,7 @@ pub struct Application {
+     startup_url: RefCell<String>,
+     #[property(get, set)]
+     decorations: Cell<bool>,
++    discord: RefCell<Option<Rc<Discord>>>,
+     tray: RefCell<Option<Tray>>,
+     mpris: RefCell<Option<Mpris>>,
+     window: RefCell<Option<Window>>,
+@@ -72,14 +76,15 @@ impl ApplicationImpl for Application {
+         let tray = Tray::default();
+         let video = Video::default();
+         let mpris = Mpris::default();
+-        let discord = Discord::new();
++        let discord = Rc::new(Discord::new());
++        *self.discord.borrow_mut() = Some(discord.clone());
+ 
+         let startup_url = self.startup_url.borrow();
+         let dev_mode = self.dev_mode.get();
+ 
+         let webview = WebView::default();
+-        webview.load_uri(&startup_url);
+         webview.inject_script(PRELOAD_SCRIPT);
++        webview.load_uri(&startup_url);
+         webview.dev_mode(dev_mode);
+ 
+         let window = Window::new(&app);
+@@ -88,14 +93,24 @@ impl ApplicationImpl for Application {
+         window.set_overlay(&webview);
+ 
+         video.connect_playback_started(clone!(
++            #[weak]
++            video,
++            #[strong]
++            discord,
+             #[weak]
+             mpris,
+             move || {
+                 mpris.start();
++                discord.playback_started();
++                for name in ["pause", "time-pos", "duration", "speed", "paused-for-cache", "seeking"] {
++                    video.observe_mpv_property(name.to_owned());
++                }
+             }
+         ));
+ 
+         video.connect_playback_ended(clone!(
++            #[strong]
++            discord,
+             #[weak]
+             window,
+             #[weak]
+@@ -103,6 +118,7 @@ impl ApplicationImpl for Application {
+             #[weak]
+             mpris,
+             move |reason| {
++                discord.playback_ended(reason);
+                 mpris.stop();
+                 window.enable_idling();
+ 
+@@ -116,9 +132,12 @@ impl ApplicationImpl for Application {
+         ));
+ 
+         video.connect_mpv_property_change(clone!(
++            #[strong]
++            discord,
+             #[weak]
+             webview,
+             move |name, value| {
++                discord.property_changed(name, &value);
+                 let message = ipc::create_response(IpcEvent::Mpv(IpcEventMpv::Change((
+                     name.to_string(),
+                     value,
+@@ -128,6 +147,28 @@ impl ApplicationImpl for Application {
+             }
+         ));
+ 
++        // The worker connects asynchronously; report status changes to the
++        // current web frontend without blocking GTK or waiting for its next retry.
++        let status_discord = Rc::downgrade(&discord);
++        let status_webview = webview.downgrade();
++        let mut last_connected = false;
++        glib::timeout_add_local(std::time::Duration::from_secs(1), move || {
++            let (Some(discord), Some(webview)) =
++                (status_discord.upgrade(), status_webview.upgrade())
++            else {
++                return glib::ControlFlow::Break;
++            };
++            let connected = discord.is_connected();
++            if connected != last_connected {
++                last_connected = connected;
++                let message = ipc::create_response(IpcEvent::Discord(
++                    IpcEventDiscord::Status(connected),
++                ));
++                webview.send(&message);
++            }
++            glib::ControlFlow::Continue
++        });
++
+         let deeplink = self.deeplink.clone();
+         webview.connect_ipc(clone!(
+             #[weak]
+@@ -162,6 +203,7 @@ impl ApplicationImpl for Application {
+                             webview.set_interface_scale(scale);
+                         }
+                         IpcEvent::MediaStatus(status) => {
++                            discord.set_paused(status);
+                             mpris.set_status(status);
+ 
+                             if status {
+@@ -171,12 +213,16 @@ impl ApplicationImpl for Application {
+                             }
+                         }
+                         IpcEvent::MediaMetadata((title, artist, artwork)) => {
++                            discord.set_metadata(title.clone(), artist.clone(), artwork.clone());
+                             mpris.set_metadata(title, artist, artwork);
+                         }
+                         IpcEvent::Quit => {
+                             app.quit();
+                         }
+                         IpcEvent::Discord(event) => match event {
++                            IpcEventDiscord::Metadata(metadata) => {
++                                discord.set_rich_metadata(metadata)
++                            }
+                             IpcEventDiscord::Connect => {
+                                 let connected = discord.connect();
+                                 let message = ipc::create_response(IpcEvent::Discord(
+@@ -194,6 +240,9 @@ impl ApplicationImpl for Application {
+                         IpcEvent::Mpv(event) => match event {
+                             IpcEventMpv::Observe(name) => video.observe_mpv_property(name),
+                             IpcEventMpv::Command((name, args)) => {
++                                if name == "loadfile" {
++                                    discord.prepare_playback();
++                                }
+                                 video.send_mpv_command(name, args)
+                             }
+                             IpcEventMpv::Set((name, value)) => video.set_mpv_property(name, value),
+@@ -311,6 +360,10 @@ impl ApplicationImpl for Application {
+     }
+ 
+     fn shutdown(&self) {
++        if let Some(discord) = self.discord.take() {
++            discord.shutdown();
++        }
++
+         if let Some(window) = self.window.take() {
+             window.destroy();
+         }
+diff --git a/src/app/ipc/event.rs b/src/app/ipc/event.rs
+index 8931dcb..f9e0ba2 100644
+--- a/src/app/ipc/event.rs
++++ b/src/app/ipc/event.rs
+@@ -14,6 +14,7 @@ pub enum IpcEventMpv {
+ 
+ #[derive(Deserialize, Debug)]
+ pub enum IpcEventDiscord {
++    Metadata(crate::app::discord::metadata::MediaMetadata),
+     Status(bool),
+     Connect,
+     Disconnect,
+diff --git a/src/app/ipc/preload.js b/src/app/ipc/preload.js
+index fd19a5c..33917a7 100644
+--- a/src/app/ipc/preload.js
++++ b/src/app/ipc/preload.js
+@@ -1,3 +1,52 @@
++// Read Stremio's already-loaded player model. This bridge performs no network requests.
++const enrichDiscordMetadata = (() => {
++    let revision = 0;
++    return (message, post) => {
++        let event;
++        try { event = JSON.parse(message); } catch (_) { return; }
++        if (event.type !== 6 || event.args?.[0] !== 'media.metadata') return;
++        const media = event.args[1];
++        if (!media || typeof media.title !== 'string') return;
++        const currentRevision = ++revision;
++        const hash = location.hash;
++        const emit = value => {
++            if (revision === currentRevision && location.hash === hash) {
++                post(JSON.stringify({type:6,args:['discord-media-context',value]}));
++            }
++        };
++        // Some custom/test frontends only supply the standard media metadata.
++        if (typeof window.core?.getState !== 'function') return;
++        Promise.resolve().then(() => window.core.getState('player')).then(player => {
++            if (player?.metaItem?.type !== 'Ready') return;
++            const meta = player.metaItem.content;
++            const selected = player.selected;
++            const id = selected?.metaRequest?.path?.id || meta?.id;
++            const videoId = selected?.streamRequest?.path?.id || id;
++            const mediaType = selected?.metaRequest?.path?.type || meta?.type;
++            if (!meta || typeof id !== 'string' || typeof videoId !== 'string') return;
++            // A delayed snapshot must not enrich metadata for a different episode.
++            let route;
++            try { route = hash.split('?')[0].replace(/^#\/?/, '').split('/').map(decodeURIComponent); }
++            catch (_) { return; }
++            if (route[0] === 'player' && route.length === 7 && (route[5] !== id || route[6] !== videoId)) return;
++            const video = Array.isArray(meta.videos) ? meta.videos.find(video => video.id === videoId) : null;
++            const numbers = videoId.split(':');
++            const season = video?.season ?? numbers[1];
++            const episode = video?.episode ?? numbers[2];
++            const suffix = mediaType === 'series' && /^\d+$/.test(String(season)) && /^\d+$/.test(String(episode)) ? `S${season} · E${episode}` : null;
++            const title = video?.title || video?.name || (media.artist ? media.title.replace(/\s*\(\d+x\d+\)$/, '') : null);
++            emit({
++                id, videoId, mediaType,
++                name: typeof meta.name === 'string' ? meta.name : media.artist || media.title,
++                episode: mediaType === 'series' ? (title ? `${title}${suffix ? ` (${suffix})` : ''}` : suffix) : null,
++                year: String(meta.releaseInfo || meta.year || ''),
++                poster: typeof meta.poster === 'string' ? meta.poster : null,
++                thumbnail: typeof video?.thumbnail === 'string' ? video.thumbnail : null,
++            });
++        }).catch(() => {}); // Core reloads must not interrupt playback or basic presence.
++    };
++})();
++
+ const createIpc = () => {
+     let listeners = [];
+ 
+@@ -9,6 +58,7 @@ const createIpc = () => {
+ 
+     const postMessage = (data) => {
+         globalThis.webkit.messageHandlers.ipc.postMessage(data);
++        enrichDiscordMetadata(data, value => globalThis.webkit.messageHandlers.ipc.postMessage(value));
+     };
+ 
+     const addEventListener = (name, listener) => {
+@@ -54,7 +104,9 @@ globalThis.chrome = {
+ };
+ 
+ window.ipc.addEventListener('message', (message) => {
+-    window.qt.webChannelTransport.onmessage(message);
++    if (typeof window.qt.webChannelTransport.onmessage === "function") {
++        window.qt.webChannelTransport.onmessage(message);
++    }
+ });
+ 
+ window.stremio_server_ipc_key = "LINUX";
+diff --git a/src/app/ipc/request.rs b/src/app/ipc/request.rs
+index 401cc1c..371a67c 100644
+--- a/src/app/ipc/request.rs
++++ b/src/app/ipc/request.rs
+@@ -124,6 +124,11 @@ impl TryFrom<IpcMessageRequest> for IpcEvent {
+ 
+                                 Ok(IpcEvent::MediaStatus(data.paused))
+                             }
++                            "discord-media-context" => {
++                                let metadata = serde_json::from_value(data)
++                                    .map_err(|_| "Invalid Discord media metadata")?;
++                                Ok(IpcEvent::Discord(IpcEventDiscord::Metadata(metadata)))
++                            }
+                             "discord-connect" => Ok(IpcEvent::Discord(IpcEventDiscord::Connect)),
+                             "discord-disconnect" => {
+                                 Ok(IpcEvent::Discord(IpcEventDiscord::Disconnect))
+@@ -147,6 +152,9 @@ impl TryFrom<IpcMessageRequest> for IpcEvent {
+                         None => match name {
+                             "app-ready" => Ok(IpcEvent::Ready),
+                             "quit" => Ok(IpcEvent::Quit),
++                            "discord-connect" => Ok(IpcEvent::Discord(IpcEventDiscord::Connect)),
++                            "discord-disconnect" => Ok(IpcEvent::Discord(IpcEventDiscord::Disconnect)),
++                            "discord-clear-activity" => Ok(IpcEvent::Discord(IpcEventDiscord::ClearActivity)),
+                             method => Err(format!("Invalid method: {method}")),
+                         },
+                     }

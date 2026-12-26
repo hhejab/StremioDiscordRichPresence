@@ -51,3 +51,16 @@ test('ignores malformed or unrelated IPC messages',async()=>{
     for(const value of ['bad JSON','{}',JSON.stringify({type:6,args:['media.status',{paused:true}]}),JSON.stringify({type:6,args:['media.metadata',{}]})]) state.send(value);
     await tick();assert.equal(state.output.length,0);
 });
+
+test('movie title is not repeated as an episode title', async () => {
+    const state = setup(async () => ({
+        metaItem: {type: 'Ready', content: {name: 'Movie', type: 'movie', id: 'tt1234',
+            videos: [{id: 'tt1234', title: 'Movie'}]}},
+        selected: {metaRequest: {path: {id: 'tt1234', type: 'movie'}}, streamRequest: {path: {id: 'tt1234'}}},
+    }));
+    state.context.location.hash = '#/player/stream/addon/meta/movie/tt1234/tt1234';
+    state.send(message('Movie'));
+    await tick();
+    assert.equal(state.output.length, 1);
+    assert.equal(state.output[0].episode, null);
+});

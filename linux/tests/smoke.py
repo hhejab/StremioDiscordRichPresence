@@ -50,8 +50,8 @@ env.update({
  'XDG_RUNTIME_DIR': str(runtime), 'TMPDIR':str(runtime), 'TMP':str(runtime), 'TEMP':str(runtime),
  'XDG_CONFIG_HOME':str(runtime/'config'), 'XDG_CACHE_HOME':str(runtime/'cache'),
  'XDG_DATA_HOME':str(runtime/'data'), 'GSETTINGS_BACKEND':'memory',
- 'GSETTINGS_SCHEMA_DIR':str(pathlib.Path(os.environ.get('XDG_DATA_HOME',str(pathlib.Path.home()/'.local/share')))/'glib-2.0/schemas'),
- 'SERVER_PATH':str(base/'idle-server.js'), 'GDK_BACKEND':'x11',
+ 'GSETTINGS_SCHEMA_DIR':str(source/'target/schemas'), 'GSK_RENDERER':'opengl',
+ 'SERVER_PATH':str(base/'idle-server.js'), 'GDK_BACKEND':'x11', 'STREMIO_DISCORD_AUTO':'0',
 })
 with (base/'smoke-app.log').open('w') as log:
     process=subprocess.Popen(['dbus-run-session','--',str(source/'target/release/stremio-linux-shell'),'--url',(base/'discord-smoke.html').as_uri()],env=env,stdout=log,stderr=subprocess.STDOUT,start_new_session=True)

@@ -7,7 +7,7 @@ I forked [Loukious/StremioDiscordRichPresence](https://github.com/Loukious/Strem
 - **Original project:** [Loukious/StremioDiscordRichPresence](https://github.com/Loukious/StremioDiscordRichPresence)
 - **Linux fork:** [hhejab/StremioDiscordRichPresence](https://github.com/hhejab/StremioDiscordRichPresence)
 
-This version is tested on CachyOS with [Stremio/stremio-linux-shell](https://github.com/Stremio/stremio-linux-shell). It supports that GTK client, not the older Qt Stremio 4 Linux client or playback in an external player.
+The original Linux port was tested on CachyOS with [Stremio/stremio-linux-shell](https://github.com/Stremio/stremio-linux-shell). The updated patch targets Stremio Linux shell **v1.3.1**. It supports that GTK client, not the older Qt Stremio 4 Linux client or playback in an external player. See the [Linux guide](linux/README.md) for the current validation status.
 
 ## Features
 
@@ -15,9 +15,9 @@ This version is tested on CachyOS with [Stremio/stremio-linux-shell](https://git
 - Shows the episode title, season, and episode number for series.
 - Shows poster artwork and an episode thumbnail when available in Stremio's metadata.
 - Shows a playback timer that updates after seeking, resuming, or changing playback speed.
-- Shows when playback is paused and removes the running timer until playback resumes.
+- Shows known playback position while paused and removes the running timer during pause, buffering or seeking.
 - Shows buttons to open IMDb and Stremio Web when the media identifiers are available.
-- Connects automatically when Stremio opens and retries if Discord starts later.
+- Respects the current Stremio connect/disconnect requests, supports opt-in automatic connection, and retries if Discord starts later.
 - Clears your activity when playback stops, finishes, or fails.
 - Disconnects when Stremio exits.
 
@@ -34,31 +34,23 @@ These screenshots belong to **Loukious's original Windows project** and are incl
 
 ## Steps to install
 
-1. Install the Linux build prerequisites listed below.
-2. Clone this fork and the supported Stremio Linux shell:
+On CachyOS / Arch Linux, see the [Linux guide](linux/README.md#install) for required packages.
 
-   ```sh
-   git clone https://github.com/hhejab/StremioDiscordRichPresence.git
-   git clone https://github.com/Stremio/stremio-linux-shell.git
-   git -C stremio-linux-shell checkout d7bb4e7795389f0d8cf96abe5f2574cee632698c
-   ```
+```sh
+git clone https://github.com/hhejab/StremioDiscordRichPresence.git
+cd StremioDiscordRichPresence
+python3 linux/install.py --install-desktop
+```
 
-3. Apply the Linux patch, run the tests, build Stremio, and add a launcher:
+The installer fetches the supported **v1.3.1** GTK shell into a versioned source directory, applies the patch, runs the tests, builds the native app, and adds a **Stremio (Rich Presence)** launcher. It leaves any existing Flatpak untouched.
 
-   ```sh
-   python3 StremioDiscordRichPresence/linux/install.py --source stremio-linux-shell --install-desktop
-   ```
+Open Discord, fully close the original Stremio and any standalone RPC companion, launch the patched application, enable Rich Presence in Stremio settings if available, and play a movie or series.
 
-4. Open Discord Desktop and launch **Stremio RPC Linux** from your applications menu.
-5. Play a movie or episode and check your Discord activity.
-
-The installer preserves an existing executable before building. The Linux patch currently targets the exact Stremio revision shown above.
-
-For an existing checkout, compatibility checks, and more installation details, see the [Linux guide](linux/README.md).
+For explicitly opted-in automatic RPC at launch, add `--auto-rpc` when installing the desktop entry. For existing checkouts, offline builds and more details, see the [Linux guide](linux/README.md).
 
 ## Configuring the mod
 
-Rich Presence starts automatically with Stremio using the default Discord application ID.
+Rich Presence uses the default public Discord application ID. Enable the Stremio preference, or opt into automatic connection with `--auto-rpc`.
 
 To use your own Discord application, set `STREMIO_DISCORD_CLIENT_ID` in Stremio's environment before launching it. See the [Linux configuration instructions](linux/README.md#install) for details.
 
@@ -84,7 +76,7 @@ For the original Windows version, visit [his repository](https://github.com/Louk
 
 - Python 3, Git, Rust, and Cargo.
 - Node.js and pkg-config.
-- GTK4 >= 4.22, libadwaita >= 1.9, and WebKitGTK 6.0 >= 2.52.
+- GTK4 >= 4.20, libadwaita >= 1.8, and WebKitGTK 6.0 >= 2.52.
 - libmpv, libepoxy, gettext, and GLib build utilities.
 
 Install these through your Linux distribution before running the installer. See the [Linux guide](linux/README.md#install) for the complete requirements.
