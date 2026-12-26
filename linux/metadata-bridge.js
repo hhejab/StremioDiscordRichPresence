@@ -38,7 +38,7 @@ const enrichDiscordMetadata = (() => {
             emit({
                 id, videoId, mediaType,
                 name: typeof meta.name === 'string' ? meta.name : media.artist || media.title,
-                episode: title ? `${title}${suffix ? ` (${suffix})` : ''}` : suffix,
+                episode: mediaType === 'series' ? (title ? `${title}${suffix ? ` (${suffix})` : ''}` : suffix) : null,
                 year: String(meta.releaseInfo || meta.year || ''),
                 poster: typeof meta.poster === 'string' ? meta.poster : null,
                 thumbnail: typeof video?.thumbnail === 'string' ? video.thumbnail : null,

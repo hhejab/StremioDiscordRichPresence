@@ -1,36 +1,83 @@
-# Native Linux port
+# Native Linux port (Stremio 1.3.1)
 
-This implementation brings the original Windows card style to the GTK Stremio Linux shell. The Windows DLL and memory offsets are not used on Linux. Instead, a bundled source patch connects native MPV events, Stremio's loaded player metadata, and the existing `discord-rich-presence` crate.
+The native port extends Stremio's GTK Linux shell instead of using Windows DLLs or a separate add-on. Native MPV events supply the playback clock, and the current Stremio web frontend supplies the loaded title and artwork.
+
+## Supported release
+
+- Stremio Linux shell **v1.3.1** (`210b217641089ee248b68d52742b43c9bc59d8cd`).
+- Stremio streaming server **v4.23.0**, as specified by that release.
+- Native Linux builds with GTK4 >= 4.20, libadwaita >= 1.8, WebKitGTK 6.0 >= 2.52, libmpv and libepoxy.
+
+The installer builds a separate native executable, **not a replacement for the existing Flathub installation**. It does not modify Flatpak files or copy account credentials. Quit the Flatpak and any third-party RPC companion before launching the native build so they do not compete for the same application ID, streaming server or Discord activity. Sign into Stremio normally if prompted.
+
+This patch is deliberately pinned to the stable release. Future Stremio releases require a compatibility check and possibly another rebase.
 
 ## Install
 
-Build dependencies: Rust/Cargo, Git, Node.js, pkg-config, gettext (`msgfmt`), GLib utilities, GTK4 >= 4.22, libadwaita >= 1.9, WebKitGTK 6.0 >= 2.52, libmpv, and libepoxy. Install these through your distribution first. The installer never installs system packages or uses sudo.
+On CachyOS or Arch, install the required packages using a fully up-to-date system:
+
+```sh
+sudo pacman -S --needed base-devel git nodejs pkgconf gtk4 libadwaita webkitgtk-6.0 mpv libepoxy gettext glib2 curl
+```
+
+Rust and Cargo are required too; if you do not already have them through Rustup or a distribution package, install `rust`:
+
+```sh
+sudo pacman -S --needed rust
+```
+
+The installer never runs sudo or upgrades the operating system.
 
 ```sh
 git clone https://github.com/hhejab/StremioDiscordRichPresence.git
-git clone https://github.com/Stremio/stremio-linux-shell.git
-git -C stremio-linux-shell checkout d7bb4e7795389f0d8cf96abe5f2574cee632698c
-python3 StremioDiscordRichPresence/linux/install.py --source stremio-linux-shell --install-desktop
+cd StremioDiscordRichPresence
+python3 linux/install.py --install-desktop
 ```
 
-The separate **Stremio RPC Linux** launcher runs the patched shell and its included streaming server. Open Discord Desktop and launch Stremio through that shortcut. Artwork and episode information depend on the selected addon metadata. Movies without an IMDb identifier get the Stremio button only. Missing poster/thumbnail data falls back to the normal title/artwork or Stremio icon.
+The installer clones the exact supported release under `~/.local/opt/stremio-rpc-linux/v1.3.1`, applies the patch, runs JavaScript and Rust tests, downloads the release's streaming server using the upstream build script, compiles Stremio and installs the separate **Stremio (Rich Presence)** launcher. The first release build can take several minutes and several GiB of disk space.
 
-For an existing clean checkout at the supported revision:
+Open Discord Desktop, launch **Stremio (Rich Presence)**, and enable Discord Rich Presence in Stremio settings if the current web frontend exposes that preference. The port reports asynchronous connection status to the frontend. Play a movie or episode to see the activity.
+
+If you explicitly want Rich Presence to connect on launch regardless of whether the web frontend sends a connect request, use:
 
 ```sh
-python3 linux/install.py --source /path/to/stremio-linux-shell --check-only
-python3 linux/install.py --source /path/to/stremio-linux-shell
+python3 linux/install.py --install-desktop --auto-rpc
 ```
 
-The installer refuses incompatible revisions and unrelated local changes. An already-applied patch is detected and can be rebuilt. Add `--offline` when the locked Rust dependencies are already cached.
+The generated launcher sets `STREMIO_DISCORD_AUTO=1`; the default is off, so a frontend connect request is required. An explicit frontend disconnect still disables the connection for that session. To override the default public Discord application ID, set `STREMIO_DISCORD_CLIENT_ID` in the launch environment. The app name on Discord is determined by that application's registered name, not by the KDE launcher.
 
-For a custom Discord application, set `STREMIO_DISCORD_CLIENT_ID` in the environment before launching Stremio. The default is the original project's public Discord application ID. The Linux connection starts automatically each launch; the frontend's explicit disconnect method disables it for the current session.
+### Existing source checkout
+
+```sh
+git clone --branch v1.3.1 --single-branch https://github.com/Stremio/stremio-linux-shell.git
+python3 linux/install.py --source stremio-linux-shell --check-only
+python3 linux/install.py --source stremio-linux-shell --install-desktop
+```
+
+The installer refuses unknown revisions and unrelated local edits before applying a patch. An already-applied patch can be rebuilt. Add `--offline` only after a successful online build has cached the locked dependencies and matching server. The installer supplies absolute paths to the release's `target/server/server.js`, `target/schemas`, and `target/locale`, and preserves the upstream OpenGL GTK renderer setting.
+
+## Rich Presence behavior
+
+- Uses existing Stremio metadata, with no separate metadata API key or additional network fetch.
+- Movie/series titles, episode names and numbers, poster and episode artwork when supplied by the selected addon.
+- Start and end timestamps based on native MPV position and duration, adjusted on seek or playback-speed changes.
+- Removes running timestamps during pause, seeking or buffering; the paused card includes the known position and total duration.
+- Refreshes on reconnect, clears stale activity when playback ends, and avoids duplicate updates from MPV's frequent clock events.
+- IMDb and Stremio Web links when supported media identifiers are available.
+
+Discord controls how timestamps, activity type, artwork and links are displayed; the exact visual layout can vary between Discord versions. External-player playback is not supported.
 
 ## Rollback
 
-Before compiling, the installer copies an existing executable to `target/release/stremio-linux-shell.before-linux-rpc-<timestamp>`. Fully quit Stremio, then copy that saved executable back to `target/release/stremio-linux-shell` to restore it. The installer also preserves an existing generated desktop entry as `.desktop.previous`.
+Keep the original Flatpak installation as a fallback. Fully quit the native build and launch the original Flatpak normally. To remove just the generated launcher:
 
-To remove source changes from a checkout where this exact patch was installed:
+```sh
+rm ~/.local/share/applications/stremio-rpc-linux.desktop
+```
+
+If an earlier launcher was backed up as `.desktop.previous`, restore it instead. Before compiling, the installer also copies an existing native executable to `target/release/stremio-linux-shell.before-linux-rpc-<timestamp>`; it restores that executable automatically if a new build fails.
+
+To remove source modifications from a checkout where this exact patch was applied:
 
 ```sh
 git -C /path/to/stremio-linux-shell apply --reverse --check /path/to/linux/stremio-linux-shell.patch
@@ -39,36 +86,20 @@ git -C /path/to/stremio-linux-shell apply --reverse /path/to/linux/stremio-linux
 
 The reverse check must succeed before reversing the patch. Save any later edits first.
 
-## Implementation
-
-- `stremio-linux-shell.patch` includes the complete Rust Discord controller, IPC integration, JavaScript metadata bridge, and Rust regression tests.
-- `metadata-bridge.js` is the reviewable bridge source mirrored in the patch. It calls the frontend's existing `window.core.getState('player')` method. It never calls `fetch`, dispatches a load action, or starts another metadata request.
-- `install.py` checks compatibility, preserves the executable, applies the patch, runs tests, builds with the existing lockfile, and optionally adds a launcher.
-- `tests/metadata.test.js` checks loaded metadata, stale episode/navigation results, core reload failures, and malformed messages.
-
-Playback state and timing come from MPV. `media.status` is treated only as a pause flag. Redirects and `loadfile` replacement are handled without losing the new episode metadata. Repeated playback-clock ticks retain stable timestamps to avoid sending every MPV update to Discord. Timers are removed while paused; at non-default playback speed the remaining-time estimate is adjusted for the selected speed.
-
-Discord socket operations run on a worker so a blocked handshake cannot freeze the player. Connection failures are retried after 15 seconds. Exit queues a clear/disconnect and process exit closes any remaining socket without waiting for a blocked handshake.
-
 ## Validation
 
 ```sh
 node --test linux/tests/metadata.test.js
-cargo test --manifest-path /path/to/stremio-linux-shell/Cargo.toml --release --locked
-cargo build --manifest-path /path/to/stremio-linux-shell/Cargo.toml --release --locked
-# Requires an active X11 display, ffmpeg and dbus-run-session; opens a test window.
+python3 -m unittest discover -s linux/tests -p 'test_*.py'
+python3 linux/install.py --source /path/to/stremio-linux-shell --check-only
+# The installer runs cargo test and cargo build with the release lockfile.
+python3 linux/install.py --source /path/to/stremio-linux-shell
+# Requires an active X11 display (or Xvfb), ffmpeg and dbus-run-session.
 python3 linux/tests/smoke.py --source /path/to/stremio-linux-shell
 ```
 
-Validated on CachyOS:
-
-- Eight Rust regression tests covering lifecycle, reconnection, artwork/buttons, Unicode limits, seeking/speed changes, pause, and invalid values.
-- Five metadata-bridge tests, including a mocked network function that fails if called.
-- A real GTK/WebKit/MPV playback test against an isolated simulated Discord socket: poster, episode thumbnail, both buttons, running timestamps, paused timer removal, episode replacement, seeking, stop cleanup, late messages, and exit.
-- Patch compatibility against both an already-patched checkout and a fresh checkout of the pinned source.
-
-The Discord payload was verified; the exact visual rendering of the card on a real Discord profile has not been manually verified.
+The update to v1.3.1 has passed forward/reverse patch checks against the release source, six metadata bridge tests and three installer tests. The Rust regression suite includes lifecycle, connection opt-in/retry, pause timing, artwork, seek/speed changes, buffering, deduplication and invalid inputs. A native Rust build and GTK/MPV/Discord runtime smoke test must still be run on a machine with the required toolchain and display before claiming full runtime compatibility. The older v1.2.2 port had been tested with a simulated Discord socket on CachyOS; those results are not a substitute for testing this release.
 
 ## Attribution and license
 
-The Windows implementation and card design originate from Loukious. The Linux integration extends the existing Stremio Linux shell's Discord module; the source patch identifies the modified upstream files and is based on the pinned source revision above. Both upstream projects use GPLv3; the original license is retained in `../LICENSE.txt`. This is a community fork, not an official Stremio or Discord release.
+The Windows implementation and card design originate from [Loukious](https://github.com/Loukious/StremioDiscordRichPresence). The Linux integration extends the existing Stremio Linux shell's Discord module. Both upstream projects use GPLv3; the original license is retained in `../LICENSE.txt`. This is a community fork, not an official Stremio or Discord release.
